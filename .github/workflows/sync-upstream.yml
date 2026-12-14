@@ -1,55 +1,91 @@
 name: Sync upstream
 
-# Keeps this fork's `main` up to date with upstream `alexgreensh/token-optimizer`.
-# Daily schedule plus manual trigger. Merge-based only: never force-pushes,
-# and a failed merge fails the workflow so conflicts are resolved by hand.
+# Keeps this fork's branch in step with its upstream by merging. Hardened.
+#
+# Guarantees (this file is the policy; review any change to it):
+#  - Triggers are schedule and manual dispatch only. No pull_request,
+#    pull_request_target, issue_comment or other trigger that fork or PR
+#    content can fire.
+#  - Never opens, edits or comments on pull requests, issues or releases.
+#  - Never pushes to upstream: the upstream remote has its push URL disabled.
+#  - Never force-pushes; a non-fast-forward push is refused by GitHub.
+#  - Uses only the job's GITHUB_TOKEN. No repository secrets are referenced,
+#    and no step executes upstream code.
+#  - Fetches only the single upstream branch; tags and other refs are ignored.
+#  - Fails closed: if upstream changes .github/workflows, .github/actions or
+#    CODEOWNERS, the job stops before merging and a human must review.
+#  - A conflict aborts the merge; the fork is never left half-merged.
 
 on:
   schedule:
-    - cron: '17 3 * * *' # daily at 03:17 UTC
+    - cron: '17 3 * * *' # daily, 03:17 UTC
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {} # no default token rights; granted per job below
 
 concurrency:
   group: sync-upstream
   cancel-in-progress: false
 
+env:
+  UPSTREAM_REPO: alexgreensh/token-optimizer
+  SYNC_BRANCH: main
+
 jobs:
   sync:
-    name: Merge upstream main into fork main
+    name: Merge upstream main into fork (fail-closed)
+    if: github.repository_owner == 'xbitz88'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
+    permissions:
+      contents: write # only to push the merge commit to this fork
     steps:
-      - name: Checkout fork with full history
-        uses: actions/checkout@v4
+      - name: Checkout fork
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
           fetch-depth: 0
+          submodules: false
           persist-credentials: true
 
-      - name: Configure Git (GitHub Actions bot identity)
+      - name: Git identity, hooks off
         run: |
+          set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config core.hooksPath /dev/null
+          git config submodule.recurse false
 
-      - name: Add upstream remote
-        run: git remote add upstream https://github.com/alexgreensh/token-optimizer.git
+      - name: Add upstream (fetch only, push disabled)
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git remote set-url --push upstream DISABLED
+          git fetch --no-tags --no-recurse-submodules --prune upstream \
+            "+refs/heads/${SYNC_BRANCH}:refs/remotes/upstream/${SYNC_BRANCH}"
 
-      - name: Fetch upstream (full history)
-        run: git fetch upstream --prune --no-tags
+      - name: Refuse upstream changes to automation or access control
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only "HEAD...refs/remotes/upstream/${SYNC_BRANCH}" -- \
+            .github/workflows .github/actions .github/CODEOWNERS)
+          if [ -n "$changed" ]; then
+            echo "::error::Upstream changes automation or CODEOWNERS. Refusing to merge; review manually:"
+            echo "$changed"
+            exit 1
+          fi
 
-      - name: Merge upstream/main into main
-        run: git merge upstream/main --no-edit
+      - name: Merge upstream (never forced)
+        run: |
+          set -euo pipefail
+          git merge --no-edit "refs/remotes/upstream/${SYNC_BRANCH}"
+          git log --oneline -5
 
-      - name: Push to origin (no force)
-        run: git push origin main
+      - name: Push to fork (non-force)
+        run: |
+          set -euo pipefail
+          git push origin "HEAD:refs/heads/${SYNC_BRANCH}"
 
-      - name: Report synced HEAD
-        if: success()
-        run: git log --oneline -5
-
-      - name: Abort conflicted merge (job stays failed)
+      - name: Abort conflicted merge
         if: failure()
         run: git merge --abort || true
